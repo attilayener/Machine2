@@ -26,6 +26,14 @@ import shutil
 import threading
 from datetime import datetime
 
+# --- TASK SPINE (11-22): the stdio loop below used to run each task INLINE, so one blocking call (a git push waiting for
+# a credential, a COM sync, a model that never answers) froze chat AND telemetry and the Java window read as hung.
+# Now: tasks run on a worker with a hard deadline, telemetry is answered immediately, and every task gets exactly one
+# reply line (success, error, or "timed out") so the GUI can never wait forever on a missing line.
+SPINE_SUBPROC_S = int(os.environ.get("MOE_SUBPROC_TIMEOUT_S", "120"))   # any child process a task starts
+SPINE_TASK_DEADLINE_S = int(os.environ.get("MOE_TASK_DEADLINE_S", "420"))  # whole task; model waits can reach ~180-300 s
+SPINE_MAX_ABANDONED = int(os.environ.get("MOE_MAX_ABANDONED", "3"))      # stuck threads we will tolerate before refusing
+
 AEGIS_REPLY_PATH = r"C:\Viper\databases\sophia\aegis_reply.txt"
 AEGIS_CHAT_DIR   = r"C:\Viper\chats\moe"
 AXIOMS_PATH      = r"C:\Viper\databases\sophia\viper_axioms.json"
@@ -515,16 +523,20 @@ def com_excel_agent(query: str) -> str:
         tbl = "projects"
         out = r"C:\Viper\reports\projects_report.xlsx"
         try:
-            res = subprocess.run([py_path, script_path, "sync-excel", db, tbl, out], capture_output=True, text=True)
+            res = subprocess.run([py_path, script_path, "sync-excel", db, tbl, out], capture_output=True, text=True, timeout=SPINE_SUBPROC_S)
             return f"Excel Automation: Sync complete.\nOutput:\n{res.stdout or res.stderr}"
+        except subprocess.TimeoutExpired:
+            return f"Excel Automation: gave up after {SPINE_SUBPROC_S}s (COM did not answer); nothing was changed by Moe."
         except Exception as e:
             return f"Excel Automation: COM failed: {e}"
     elif "access" in query.lower():
         access_path = r"C:\Viper\databases\inventory.accdb"
         sql = "SELECT * FROM inventory"
         try:
-            res = subprocess.run([py_path, script_path, "query-access", access_path, sql], capture_output=True, text=True)
+            res = subprocess.run([py_path, script_path, "query-access", access_path, sql], capture_output=True, text=True, timeout=SPINE_SUBPROC_S)
             return f"Access Automation: Query complete.\nOutput:\n{res.stdout or res.stderr}"
+        except subprocess.TimeoutExpired:
+            return f"Access Automation: gave up after {SPINE_SUBPROC_S}s (COM did not answer)."
         except Exception as e:
             return f"Access Automation: COM failed: {e}"
             
@@ -538,18 +550,21 @@ def git_sync_agent(query: str) -> str:
     cwd = r"C:\Users\viper\gan-otg-db"
     
     try:
-        status_res = subprocess.run([git_path, "status", "--short"], capture_output=True, text=True, cwd=cwd)
+        # 11-22 spine hardening: every git call has a deadline, and GIT_TERMINAL_PROMPT=0 / GCM_INTERACTIVE=never stop a
+        # credential prompt from waiting for a keyboard nobody is at (that wait is what froze the whole bridge).
+        _genv = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+        status_res = subprocess.run([git_path, "status", "--short"], capture_output=True, text=True, cwd=cwd, timeout=30, env=_genv)
         if not status_res.stdout.strip():
             return "[Routing] Routed to GitHubAgent. Committing modified scripts... Git Sync Agent: No modified files found to commit."
-        
+
         # Add updated files (respecting SOP-000 by adding only modified/tracked updates, not deleted)
-        subprocess.run([git_path, "add", "-u"], capture_output=True, text=True, cwd=cwd)
-        
+        subprocess.run([git_path, "add", "-u"], capture_output=True, text=True, cwd=cwd, timeout=60, env=_genv)
+
         # Commit changes
-        commit_res = subprocess.run([git_path, "commit", "-m", "Moe commit: auto-save modified scripts"], capture_output=True, text=True, cwd=cwd)
-        
+        commit_res = subprocess.run([git_path, "commit", "-m", "Moe commit: auto-save modified scripts"], capture_output=True, text=True, cwd=cwd, timeout=60, env=_genv)
+
         # Push changes
-        push_res = subprocess.run([git_path, "push"], capture_output=True, text=True, cwd=cwd)
+        push_res = subprocess.run([git_path, "push"], capture_output=True, text=True, cwd=cwd, timeout=90, env=_genv)
         
         return (
             f"[Routing] Routed to GitHubAgent. Committing modified scripts...\n"
@@ -557,6 +572,8 @@ def git_sync_agent(query: str) -> str:
             f"Commit output:\n{commit_res.stdout}\n"
             f"Push output:\n{push_res.stdout or push_res.stderr}"
         )
+    except subprocess.TimeoutExpired as e:
+        return f"[Routing] Routed to GitHubAgent. Git Sync Agent gave up: a git step passed its deadline ({e.timeout}s); the step was stopped."
     except Exception as e:
         return f"[Routing] Routed to GitHubAgent. Committing modified scripts... Git Sync Agent failed: {e}"
 
@@ -798,8 +815,10 @@ def adk_coordinator_agent(query: str) -> str:
     script_path = r"C:\Users\viper\gan-otg-db\viper-scripts\adk_llm_channel.py"
     py_path = r"C:\Users\viper\AppData\Local\Programs\Python\Python311\python.exe"
     try:
-        res = subprocess.run([py_path, script_path], capture_output=True, text=True)
+        res = subprocess.run([py_path, script_path], capture_output=True, text=True, timeout=SPINE_SUBPROC_S)
         return f"Google ADK Agent Output:\n{res.stdout or res.stderr}"
+    except subprocess.TimeoutExpired:
+        return f"Google ADK Agent: gave up after {SPINE_SUBPROC_S}s."
     except Exception as e:
         return f"Google ADK Agent execution failed: {e}"
 
@@ -1351,6 +1370,64 @@ def main():
         sys.stdout.write(json.dumps({"answer": "Moe online. Autonomous engine started.", "done": True}) + "\n")
         sys.stdout.flush()
         
+        import queue as _queue
+
+        _out_lock = threading.Lock()
+
+        def _emit(obj):
+            """One whole line per call, under a lock: the worker and the telemetry path never interleave bytes."""
+            with _out_lock:
+                sys.stdout.write(json.dumps(obj) + "\n")
+                sys.stdout.flush()
+
+        def _human_error(e):
+            # Never show raw HTTP status text — always human-readable
+            err_str = str(e)
+            if "500" in err_str or "Internal Server" in err_str or "HTTP Error" in err_str:
+                return "Model busy — try again in a moment."
+            return f"Moe error: {err_str[:120]}"
+
+        _jobs = _queue.Queue()
+        _abandoned = []   # task threads past their deadline that are still alive (Python cannot kill a thread)
+
+        def _run_one(query):
+            box = {}
+
+            def _inner():
+                try:
+                    box["r"] = process_query(query)
+                except Exception as e:
+                    box["e"] = e
+
+            t = threading.Thread(target=_inner, name="moe-task", daemon=True)
+            t.start()
+            t.join(SPINE_TASK_DEADLINE_S)
+            if t.is_alive():
+                _abandoned.append(t)
+                _emit({"answer": f"Task timed out after {SPINE_TASK_DEADLINE_S}s and was abandoned — Moe is still responsive; try again or ask for something smaller.",
+                       "agent": "spine_watchdog", "done": True, "timed_out": True})
+                return
+            if "e" in box:
+                _emit({"answer": _human_error(box["e"]), "done": True})
+                return
+            answer, agent_name = box["r"]
+            _emit({"answer": answer, "agent": agent_name, "done": True})
+
+        def _worker():
+            while True:
+                q = _jobs.get()
+                if q is None:
+                    return
+                try:
+                    _run_one(q)
+                except Exception as e:   # the worker itself must never die: a dead worker is a silent hang
+                    try:
+                        _emit({"answer": _human_error(e), "done": True})
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name="moe-spine-worker", daemon=True).start()
+
         while True:
             try:
                 line = sys.stdin.readline()
@@ -1360,8 +1437,8 @@ def main():
                 if not line:
                     continue
                 msg = json.loads(line)
-                
-                # Check for telemetry request ping
+
+                # Telemetry is answered at once, on this thread, even while a task is running.
                 if msg.get("telemetry_request") is True:
                     telemetry_obj = get_telemetry_data()
                     telemetry_obj["telemetry"] = {
@@ -1371,22 +1448,20 @@ def main():
                         "active_agents": telemetry_obj["active_agents"],
                         "status": telemetry_obj["status"]
                     }
-                    sys.stdout.write(json.dumps(telemetry_obj) + "\n")
+                    _emit(telemetry_obj)
                 else:
                     query = msg.get("query", "").strip()
                     if not query:
                         continue
-                    answer, agent_name = process_query(query)
-                    sys.stdout.write(json.dumps({"answer": answer, "agent": agent_name, "done": True}) + "\n")
+                    _abandoned[:] = [t for t in _abandoned if t.is_alive()]
+                    if len(_abandoned) >= SPINE_MAX_ABANDONED:
+                        _emit({"answer": f"Moe is still unwinding {len(_abandoned)} stuck tasks — not taking new work until they finish.", "agent": "spine_watchdog", "done": True})
+                    elif _jobs.qsize() >= 4:
+                        _emit({"answer": "Moe has 4 tasks queued already — wait for one to finish.", "agent": "spine_watchdog", "done": True})
+                    else:
+                        _jobs.put(query)
             except Exception as e:
-                # Never show raw HTTP status text — always human-readable
-                err_str = str(e)
-                if "500" in err_str or "Internal Server" in err_str or "HTTP Error" in err_str:
-                    msg = "Model busy — try again in a moment."
-                else:
-                    msg = f"Moe error: {err_str[:120]}"
-                sys.stdout.write(json.dumps({"answer": msg, "done": True}) + "\n")
-            sys.stdout.flush()
+                _emit({"answer": _human_error(e), "done": True})
 
 if __name__ == "__main__":
     main()
